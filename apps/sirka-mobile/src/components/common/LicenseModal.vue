@@ -50,7 +50,8 @@ const isDeactivateUnlocked = ref(false);
 
 // Advanced API config state
 const configAppId = ref(licenseStore.apiConfig.appId);
-const configApiKey = ref(licenseStore.apiConfig.apiKey);
+const configMode = ref<'test' | 'live'>((licenseStore.apiConfig.apiKey || '').startsWith('tt_live_') ? 'live' : 'test');
+const configPublicKey = ref(licenseStore.apiConfig.publicKey || '');
 const configBaseUrl = ref(licenseStore.apiConfig.baseUrl);
 const configSavedMsg = ref(false);
 
@@ -181,9 +182,28 @@ watch(() => licenseStore.showModal, (isOpen) => {
     isDeactivateUnlocked.value = false;
     stopAutoPolling();
   } else {
-    if (!licenseStore.isLicensed && activeTab.value === 'status') {
+    if (
+      licenseStore.apiConfig.appId === 'app_2ee4f785d508' ||
+      licenseStore.apiConfig.baseUrl === 'https://tertaut.com' ||
+      licenseStore.apiConfig.baseUrl === 'https://tertaut.com/api/v1'
+    ) {
+      licenseStore.resetApiConfigToEnv();
+    }
+    configAppId.value = licenseStore.apiConfig.appId;
+    configMode.value = (licenseStore.apiConfig.apiKey || '').startsWith('tt_live_') ? 'live' : 'test';
+    configPublicKey.value = licenseStore.apiConfig.publicKey || '';
+    configBaseUrl.value = licenseStore.apiConfig.baseUrl;
+    if (licenseStore.isLicensed && activeTab.value === 'activate') {
+      activeTab.value = 'status';
+    } else if (!licenseStore.isLicensed && activeTab.value === 'status') {
       activeTab.value = 'buy';
     }
+  }
+});
+
+watch(() => licenseStore.isLicensed, (licensed) => {
+  if (licensed && activeTab.value === 'activate') {
+    activeTab.value = 'status';
   }
 });
 
@@ -255,7 +275,8 @@ async function handleDeactivate() {
 function handleSaveConfig() {
   licenseStore.updateApiConfig({
     appId: configAppId.value,
-    apiKey: configApiKey.value,
+    apiKey: configMode.value === 'live' ? 'tt_live_client' : 'tt_test_client',
+    publicKey: configPublicKey.value,
     baseUrl: configBaseUrl.value
   });
   configSavedMsg.value = true;
@@ -269,7 +290,8 @@ function handleResetConfig() {
   }
   const fresh = licenseStore.resetApiConfigToEnv();
   configAppId.value = fresh.appId;
-  configApiKey.value = fresh.apiKey;
+  configMode.value = (fresh.apiKey || '').startsWith('tt_live_') ? 'live' : 'test';
+  configPublicKey.value = fresh.publicKey || '';
   configBaseUrl.value = fresh.baseUrl;
   configSavedMsg.value = true;
   setTimeout(() => { configSavedMsg.value = false; }, 3000);
@@ -393,6 +415,7 @@ onUnmounted(() => {
         </button>
 
         <button
+          v-if="!licenseStore.isLicensed"
           type="button"
           class="px-4 py-2.5 font-semibold border-b-2 transition-all cursor-pointer flex items-center gap-2 -mb-px"
           :class="activeTab === 'activate' ? 'border-blue-600 text-blue-600 bg-white' : 'border-transparent text-gray-600 hover:text-gray-900'"
@@ -791,7 +814,22 @@ onUnmounted(() => {
 
         <!-- TAB 3: PUNYA KODE LISENSI (AKTIVASI MANUAL) -->
         <template v-else-if="activeTab === 'activate'">
-          <div class="space-y-3">
+          <div v-if="licenseStore.isLicensed" class="p-4 rounded-lg bg-emerald-50 border border-emerald-200 text-center space-y-2.5">
+            <div class="text-xs font-bold text-emerald-900">
+              Perangkat ini sudah aktif berlisensi.
+            </div>
+            <p class="text-[11px] text-emerald-700">
+              Form input lisensi baru hanya muncul bila lisensi belum aktif, dicabut (revoked), atau telah dilepas.
+            </p>
+            <button
+              type="button"
+              class="px-3.5 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer shadow-2xs"
+              @click="activeTab = 'status'"
+            >
+              Lihat Status Lisensi
+            </button>
+          </div>
+          <div v-else class="space-y-3">
             <!-- Input Kunci Lisensi -->
             <div>
               <label class="block text-xs font-bold text-gray-700 mb-1.5">
@@ -892,11 +930,33 @@ onUnmounted(() => {
             </div>
 
             <div>
-              <label class="block font-medium text-gray-700 mb-1">Client Mode Marker</label>
+              <label class="block font-medium text-gray-700 mb-1">Mode Produk</label>
+              <div class="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  class="px-3 py-1.5 rounded-md border text-xs font-semibold transition-colors cursor-pointer"
+                  :class="configMode === 'test' ? 'bg-amber-50 border-amber-400 text-amber-800' : 'bg-white border-gray-300 text-gray-600 hover:bg-gray-50'"
+                  @click="configMode = 'test'"
+                >
+                  Test (Sandbox)
+                </button>
+                <button
+                  type="button"
+                  class="px-3 py-1.5 rounded-md border text-xs font-semibold transition-colors cursor-pointer"
+                  :class="configMode === 'live' ? 'bg-emerald-50 border-emerald-500 text-emerald-800' : 'bg-white border-gray-300 text-gray-600 hover:bg-gray-50'"
+                  @click="configMode = 'live'"
+                >
+                  Live (Produksi)
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label class="block font-medium text-gray-700 mb-1">Public Key (Ed25519)</label>
               <input
-                v-model="configApiKey"
+                v-model="configPublicKey"
                 type="text"
-                placeholder="tt_test_client"
+                placeholder="hherbQmR4uJeFGDAdIB_wRh7Qx1wFfMPX-tw5-3hpyQ"
                 class="w-full px-3 py-1.5 rounded-md border border-gray-300 bg-white text-gray-900 font-mono text-xs focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
               />
             </div>

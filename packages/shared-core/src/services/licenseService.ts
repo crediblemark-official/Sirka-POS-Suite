@@ -85,8 +85,26 @@ export function getTertautConfig(): TertautApiConfig {
   const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(CONFIG_STORAGE_KEY) : null;
   const parsed = safeParse<Partial<TertautApiConfig>>(saved, {}, 'TertautConfig');
 
+  // Bersihkan override lokal warisan (app_2ee4f785d508 / baseUrl tertaut.com tanpa api.) agar dev server langsung memakai env v3.
+  const isStaleLegacyOverride =
+    parsed.appId === 'app_2ee4f785d508' ||
+    parsed.baseUrl === 'https://tertaut.com' ||
+    parsed.baseUrl === 'https://tertaut.com/api/v1';
+
+  if (isStaleLegacyOverride) {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('sirka_pos_tertaut_config_v2');
+      localStorage.removeItem(CONFIG_STORAGE_KEY);
+    }
+    return base;
+  }
+
+  const savedApiKey = parsed.apiKey === 'tt_live_client' || parsed.apiKey === 'tt_test_client'
+    ? parsed.apiKey
+    : base.apiKey;
+
   return {
-    apiKey: base.apiKey,
+    apiKey: savedApiKey,
     appId: parsed.appId || base.appId,
     baseUrl: normalizeBaseUrl(parsed.baseUrl || base.baseUrl),
     webUrl: normalizeBaseUrl(parsed.webUrl || base.webUrl, DEFAULT_TERTAUT_WEB_URL),
@@ -98,8 +116,11 @@ export function getTertautConfig(): TertautApiConfig {
 
 export function saveTertautConfig(config: Partial<TertautApiConfig>): TertautApiConfig {
   const current = getTertautConfig();
+  const nextApiKey = config.apiKey !== undefined
+    ? (config.apiKey.trim().startsWith('tt_live_') ? 'tt_live_client' : 'tt_test_client')
+    : current.apiKey;
   const updated: TertautApiConfig = {
-    apiKey: current.apiKey,
+    apiKey: nextApiKey,
     appId: (config.appId !== undefined ? config.appId : current.appId).trim(),
     baseUrl: normalizeBaseUrl(config.baseUrl !== undefined ? config.baseUrl : current.baseUrl),
     webUrl: normalizeBaseUrl(config.webUrl !== undefined ? config.webUrl : current.webUrl, DEFAULT_TERTAUT_WEB_URL),

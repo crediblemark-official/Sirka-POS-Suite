@@ -101,6 +101,23 @@ describe('Sistem Lisensi Tertaut.com - Konfigurasi & Error Mapping', () => {
     expect(updated.appId).toBe('app_test_sirka');
     expect(updated.apiKey).toBe('tt_test_client');
     expect(updated.baseUrl).toBe('https://api.tertaut.com'); // trailing slash removed
+
+    const liveUpdated = saveTertautConfig({ apiKey: 'tt_live_client', publicKey: 'pk_test_123' });
+    expect(liveUpdated.apiKey).toBe('tt_live_client');
+    expect(liveUpdated.publicKey).toBe('pk_test_123');
+    expect(getTertautConfig().apiKey).toBe('tt_live_client');
+  });
+
+  test('getTertautConfig membersihkan override warisan app_2ee4f785d508 di localStorage', () => {
+    localStorage.setItem(
+      'sirka_pos_tertaut_config_v3',
+      JSON.stringify({ appId: 'app_2ee4f785d508', baseUrl: 'https://tertaut.com' })
+    );
+
+    const config = getTertautConfig();
+    expect(config.appId).toBe('app_c0d2fecb36dd');
+    expect(config.baseUrl).toBe('https://api.tertaut.com');
+    expect(localStorage.getItem('sirka_pos_tertaut_config_v3')).toBeNull();
   });
 
   test('formatLicensingError menerjemahkan error SDK ke Bahasa Indonesia yang ramah', () => {
