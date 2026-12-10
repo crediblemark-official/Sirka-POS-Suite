@@ -22,8 +22,6 @@ import {
   Lock,
   Unlock,
   ExternalLink,
-  QrCode,
-  Building2,
   CheckCircle2,
   RotateCcw
 } from 'lucide-vue-next';
@@ -46,7 +44,6 @@ const inputDeviceName = ref(licenseStore.deviceName || '');
 const showRawKey = ref(false);
 const copiedKey = ref(false);
 const copiedHwid = ref(false);
-const copiedPaymentCode = ref(false);
 const isDev = import.meta.env.DEV;
 const showAdvancedConfig = ref(false);
 const isDeactivateUnlocked = ref(false);
@@ -57,12 +54,10 @@ const configApiKey = ref(licenseStore.apiConfig.apiKey);
 const configBaseUrl = ref(licenseStore.apiConfig.baseUrl);
 const configSavedMsg = ref(false);
 
-// Active Tab: Jika sudah aktif default ke 'status', jika belum default ke 'buy' (Alur 2 B)
+// Active Tab: Jika sudah aktif default ke 'status', jika belum default ke 'buy'
 const activeTab = ref<'status' | 'buy' | 'activate'>(licenseStore.isLicensed ? 'status' : 'buy');
 
-// Tertaut Alur 2 B In-App Checkout state
-const buyRail = ref<'qris' | 'va'>('qris');
-const buyVaBank = ref<'MANDIRI' | 'BCA' | 'BRI' | 'BNI'>('MANDIRI');
+// Tertaut v3 Hosted Checkout + status polling state
 const buyEmail = ref(licenseStore.customerEmail || '');
 const buyName = ref(licenseStore.customerName || '');
 const isCreatingCheckout = ref(false);
@@ -73,8 +68,6 @@ const checkoutSession = ref<{
   transactionId: string;
   ticket?: string;
   checkoutUrl: string;
-  qrDataUrl?: string;
-  paymentCode?: string;
   status: string;
 } | null>(null);
 
@@ -82,14 +75,13 @@ let autoPollTimer: ReturnType<typeof setInterval> | null = null;
 
 function startAutoPolling() {
   stopAutoPolling();
-  // Live polling setiap 2.5 detik (Alur 2 B)
   autoPollTimer = setInterval(async () => {
     if (!checkoutSession.value || checkoutSession.value.status === 'PAID' || paymentSuccess.value) {
       stopAutoPolling();
       return;
     }
     await pollPaymentStatus(true);
-  }, 2500);
+  }, 3000);
 }
 
 function stopAutoPolling() {
@@ -125,41 +117,45 @@ async function pollPaymentStatus(silent = false) {
   }
 }
 
-async function handleStartInAppCheckout() {
-  if (!buyEmail.value.trim()) return;
+async function openExternalUrl(url: string) {
+  if (!url) return;
+  try {
+    const { openUrl } = await import('@tauri-apps/plugin-opener');
+    await openUrl(url);
+  } catch {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+}
+
+async function handleOpenHostedCheckout() {
+  const email = buyEmail.value.trim();
+  // Jika email belum diisi, langsung buka halaman whitelabel /pay/ tanpa membuat sesi polling.
+  if (!email) {
+    await openExternalUrl(licenseStore.officialCheckoutUrl);
+    return;
+  }
+
   isCreatingCheckout.value = true;
   try {
     const res = await licenseStore.startCheckout({
-      customerEmail: buyEmail.value.trim(),
-      customerName: buyName.value.trim() || undefined,
-      amount: licenseStore.apiConfig.targetPrice || 135000,
-      paymentRail: buyRail.value,
-      vaBank: buyRail.value === 'va' ? buyVaBank.value : undefined
+      customerEmail: email,
+      customerName: buyName.value.trim() || undefined
     });
 
-    let url = res.hostedPayUrl || res.checkoutUrl || '';
-    if (url && res.ticket && url.includes('/pay/') && !url.includes('ticket=')) {
-      url += (url.includes('?') ? '&' : '?') + `ticket=${encodeURIComponent(res.ticket)}`;
-    }
-    if (url && url.includes('/pay/') && !url.includes('email=')) {
-      url += `&email=${encodeURIComponent(buyEmail.value.trim())}&amount=${licenseStore.apiConfig.targetPrice || 135000}`;
-    }
-
+    const url = res.hostedPayUrl || res.checkoutUrl || licenseStore.officialCheckoutUrl;
     checkoutSession.value = {
       transactionId: res.transactionId,
       ticket: res.ticket,
       checkoutUrl: url,
-      qrDataUrl: res.qrDataUrl,
-      paymentCode: res.paymentCode,
       status: 'PENDING'
     };
     paymentSuccess.value = false;
 
-    // Mulai background auto-polling status
+    await openExternalUrl(url);
     startAutoPolling();
   } catch (err: any) {
-    console.error('[LicenseModal] Gagal memulai in-app checkout:', err);
-    licenseStore.errorMessage = err?.message || 'Gagal membuat sesi pembayaran Tertaut.';
+    console.error('[LicenseModal] Gagal memulai checkout:', err);
+    licenseStore.errorMessage = err?.message || 'Gagal membuka halaman pembayaran Tertaut.';
   } finally {
     isCreatingCheckout.value = false;
   }
@@ -171,26 +167,8 @@ function handleResetCheckout() {
   paymentSuccess.value = false;
 }
 
-async function handleCopyPaymentCode() {
-  if (!checkoutSession.value?.paymentCode) return;
-  try {
-    await navigator.clipboard.writeText(checkoutSession.value.paymentCode);
-    copiedPaymentCode.value = true;
-    setTimeout(() => { copiedPaymentCode.value = false; }, 2000);
-  } catch (err) {
-    console.warn('Gagal menyalin paymentCode:', err);
-  }
-}
-
 async function openHostedPayUrl() {
-  const url = checkoutSession.value?.checkoutUrl || licenseStore.officialCheckoutUrl;
-  if (!url) return;
-  try {
-    const { openUrl } = await import('@tauri-apps/plugin-opener');
-    await openUrl(url);
-  } catch {
-    window.open(url, '_blank', 'noopener,noreferrer');
-  }
+  await openExternalUrl(checkoutSession.value?.checkoutUrl || licenseStore.officialCheckoutUrl);
 }
 
 function closeModal() {
@@ -280,6 +258,19 @@ function handleSaveConfig() {
     apiKey: configApiKey.value,
     baseUrl: configBaseUrl.value
   });
+  configSavedMsg.value = true;
+  setTimeout(() => { configSavedMsg.value = false; }, 3000);
+}
+
+function handleResetConfig() {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.removeItem('sirka_pos_tertaut_config_v2');
+    localStorage.removeItem('sirka_pos_tertaut_config_v3');
+  }
+  const fresh = licenseStore.resetApiConfigToEnv();
+  configAppId.value = fresh.appId;
+  configApiKey.value = fresh.apiKey;
+  configBaseUrl.value = fresh.baseUrl;
   configSavedMsg.value = true;
   setTimeout(() => { configSavedMsg.value = false; }, 3000);
 }
@@ -375,7 +366,7 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <!-- Tab Navigation (Alur 2 B: Beli Lisensi In-App) -->
+      <!-- Tab Navigation (Hosted Checkout v3) -->
       <div class="flex border-b border-gray-200 bg-gray-50 px-5 shrink-0 text-xs">
         <button
           type="button"
@@ -398,13 +389,7 @@ onUnmounted(() => {
           @click="activeTab = 'buy'"
         >
           <Sparkles :size="14" class="text-emerald-600" />
-          <span>Beli Lisensi (QRIS / VA)</span>
-          <span
-            v-if="!licenseStore.isLicensed"
-            class="px-1.5 py-0.2 rounded-full text-[9px] bg-emerald-600 text-white font-bold"
-          >
-            Alur In-App
-          </span>
+          <span>Beli Lisensi</span>
         </button>
 
         <button
@@ -643,7 +628,7 @@ onUnmounted(() => {
           </div>
         </template>
 
-        <!-- TAB 2: BELI LISENSI (ALUR 2 B - IN-APP CUSTOM UI DENGAN QRIS / VA) -->
+        <!-- TAB 2: BELI LISENSI (HOSTED CHECKOUT WHITELABEL v3) -->
         <template v-else-if="activeTab === 'buy'">
           <div class="space-y-3.5">
             <!-- Header Kartu Produk -->
@@ -655,7 +640,7 @@ onUnmounted(() => {
                     <span>Lisensi Resmi Sirka POS Studio</span>
                   </div>
                   <p class="text-[11px] text-gray-600 mt-0.5">
-                    Aktivasi otomatis & instan langsung di kasir tanpa perlu keluar aplikasi.
+                    Pembayaran melalui halaman checkout resmi. Lisensi dikirim ke email dan bisa langsung diaktivasi.
                   </p>
                 </div>
                 <div class="text-right shrink-0">
@@ -695,12 +680,11 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- KONDISI B: SESI CHECKOUT SEDANG AKTIF (MENAMPILKAN QRIS / VA + LIVE POLLING) -->
+            <!-- KONDISI B: MENUNGGU PEMBAYARAN DI BROWSER -->
             <div
               v-else-if="checkoutSession"
               class="p-4 rounded-lg bg-gray-50 border border-blue-200 space-y-3 animate-in fade-in"
             >
-              <!-- Live Polling Indicator -->
               <div class="flex items-center justify-between pb-2.5 border-b border-gray-200">
                 <div class="flex items-center gap-2">
                   <span class="relative flex h-2.5 w-2.5">
@@ -708,58 +692,18 @@ onUnmounted(() => {
                     <span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
                   </span>
                   <span class="text-xs font-semibold text-gray-800">
-                    Menunggu Pembayaran...
+                    Menunggu Pembayaran di Browser...
                   </span>
                 </div>
                 <span class="text-[11px] text-gray-500 font-medium">
-                  Deteksi Otomatis Aktif
+                  Auto-aktivasi aktif
                 </span>
               </div>
 
-              <!-- JALUR 1: TAMPILKAN QRIS DINAMIS IN-APP -->
-              <div v-if="checkoutSession.qrDataUrl" class="text-center space-y-2 py-1">
-                <div class="bg-white p-3 rounded-lg border border-gray-300 inline-block shadow-xs">
-                  <img
-                    :src="checkoutSession.qrDataUrl"
-                    alt="QRIS Pembayaran Resmi"
-                    class="w-52 h-52 mx-auto object-contain select-none"
-                  />
-                  <div class="text-[11px] font-bold text-gray-700 mt-1 flex items-center justify-center gap-1.5">
-                    <QrCode :size="13" class="text-emerald-600" />
-                    <span>QRIS Resmi — Bebas Biaya Admin</span>
-                  </div>
-                </div>
-                <p class="text-xs text-gray-600 max-w-sm mx-auto">
-                  Scan kode QR di atas menggunakan <strong>BCA Mobile, Livin, BRImo, GoPay, OVO, Dana, ShopeePay</strong>, atau m-Banking apapun.
-                </p>
-                <div class="text-xs font-bold text-gray-800">
-                  Total Bayar: <span class="text-emerald-700 text-sm font-extrabold">Rp 135.000</span>
-                </div>
-              </div>
+              <p class="text-xs text-gray-600 leading-relaxed">
+                Selesaikan pembayaran di halaman checkout yang terbuka pada browser Anda. Aplikasi akan mendeteksi status lunas secara otomatis.
+              </p>
 
-              <!-- JALUR 2: TAMPILKAN VIRTUAL ACCOUNT IN-APP -->
-              <div v-else-if="checkoutSession.paymentCode" class="space-y-2.5 py-1">
-                <div class="p-3 bg-white rounded-lg border border-gray-300 text-center space-y-1 shadow-xs">
-                  <div class="text-xs text-gray-500 font-medium">Nomor Virtual Account {{ buyVaBank }}</div>
-                  <div class="text-xl font-mono font-extrabold text-blue-900 tracking-wider select-all py-1">
-                    {{ checkoutSession.paymentCode }}
-                  </div>
-                  <button
-                    type="button"
-                    class="px-3 py-1 rounded-md text-xs font-semibold bg-gray-100 hover:bg-gray-200 text-gray-700 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
-                    @click="handleCopyPaymentCode"
-                  >
-                    <Check v-if="copiedPaymentCode" :size="13" class="text-emerald-600" />
-                    <Copy v-else :size="13" />
-                    <span>{{ copiedPaymentCode ? 'Nomor Tersalin!' : 'Salin Nomor Rekening' }}</span>
-                  </button>
-                </div>
-                <p class="text-[11px] text-gray-600 text-center">
-                  Transfer tepat <strong>Rp 135.000</strong> ke nomor VA di atas. Sistem akan mendeteksi pelunasan secara instan.
-                </p>
-              </div>
-
-              <!-- Sesi Status & Tombol Aksi -->
               <div class="pt-2 border-t border-gray-200 flex flex-wrap items-center justify-between gap-2">
                 <button
                   type="button"
@@ -767,18 +711,17 @@ onUnmounted(() => {
                   @click="handleResetCheckout"
                 >
                   <RotateCcw :size="13" />
-                  <span>Ganti Metode / Batal</span>
+                  <span>Batal</span>
                 </button>
 
                 <div class="flex items-center gap-2">
                   <button
                     type="button"
                     class="px-3 py-1.5 rounded-md text-xs font-semibold bg-white hover:bg-gray-50 border border-gray-300 text-gray-700 transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs"
-                    title="Buka kasir di browser sebagai alternatif (Alur 1 B)"
                     @click="openHostedPayUrl"
                   >
                     <ExternalLink :size="13" />
-                    <span>Buka di Web (Alur 1 B)</span>
+                    <span>Buka Halaman Pembayaran</span>
                   </button>
 
                   <button
@@ -788,133 +731,45 @@ onUnmounted(() => {
                     @click="pollPaymentStatus(false)"
                   >
                     <RefreshCw :size="13" :class="{ 'animate-spin': isCheckingPayment }" />
-                    <span>{{ isCheckingPayment ? 'Mengecek...' : 'Cek Status Manual' }}</span>
+                    <span>{{ isCheckingPayment ? 'Mengecek...' : 'Cek Status' }}</span>
                   </button>
                 </div>
               </div>
             </div>
 
-            <!-- KONDISI C: FORM AWAL PEMBUATAN SESI IN-APP (SELEKSI METODE & DATA PEMBELI) -->
+            <!-- KONDISI C: MENUJU HOSTED CHECKOUT -->
             <div v-else class="space-y-3">
-              <!-- Pemilihan Jalur Pembayaran (QRIS vs VA) -->
               <div>
-                <label class="block text-xs font-bold text-gray-700 mb-1.5">
-                  Pilih Metode Pembayaran
+                <label class="block text-xs font-bold text-gray-700 mb-1">
+                  Email Penerima Lisensi (Opsional)
                 </label>
-                <div class="grid grid-cols-2 gap-2">
-                  <!-- Opsi QRIS -->
-                  <button
-                    type="button"
-                    class="p-2.5 rounded-lg border text-left cursor-pointer transition-all flex flex-col gap-1"
-                    :class="buyRail === 'qris' ? 'border-emerald-600 bg-emerald-50/70 ring-1 ring-emerald-600 text-emerald-950' : 'border-gray-200 bg-white hover:bg-gray-50 text-gray-700'"
-                    @click="buyRail = 'qris'"
-                  >
-                    <div class="flex items-center justify-between">
-                      <div class="flex items-center gap-1.5 font-bold text-xs">
-                        <QrCode :size="14" class="text-emerald-600" />
-                        <span>QRIS Instan</span>
-                      </div>
-                      <span class="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-emerald-600 text-white">
-                        Populer
-                      </span>
-                    </div>
-                    <p class="text-[10px] text-gray-500 leading-tight">
-                      Scan via GoPay, Dana, OVO, BCA, Livin, ShopeePay, dll.
-                    </p>
-                  </button>
-
-                  <!-- Opsi Virtual Account -->
-                  <button
-                    type="button"
-                    class="p-2.5 rounded-lg border text-left cursor-pointer transition-all flex flex-col gap-1"
-                    :class="buyRail === 'va' ? 'border-blue-600 bg-blue-50/70 ring-1 ring-blue-600 text-blue-950' : 'border-gray-200 bg-white hover:bg-gray-50 text-gray-700'"
-                    @click="buyRail = 'va'"
-                  >
-                    <div class="flex items-center justify-between">
-                      <div class="flex items-center gap-1.5 font-bold text-xs">
-                        <Building2 :size="14" class="text-blue-600" />
-                        <span>Virtual Account</span>
-                      </div>
-                      <span class="text-[9px] font-semibold text-gray-400">Transfer Bank</span>
-                    </div>
-                    <p class="text-[10px] text-gray-500 leading-tight">
-                      Mandiri, BCA, BRI, BNI (Terverifikasi otomatis).
-                    </p>
-                  </button>
-                </div>
+                <input
+                  v-model="buyEmail"
+                  type="email"
+                  placeholder="nama@toko-anda.com"
+                  class="w-full px-3 py-2 rounded-md border border-gray-300 bg-white text-xs text-gray-900 focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-blue-500 placeholder:text-gray-400 shadow-2xs"
+                />
+                <p class="text-[10px] text-gray-500 mt-0.5">
+                  Isi email bila ingin aktivasi otomatis setelah bayar di browser; atau kosongkan untuk mengisi langsung di halaman checkout.
+                </p>
               </div>
 
-              <!-- Pilihan Bank VA jika memilih VA -->
-              <div v-if="buyRail === 'va'" class="p-2.5 rounded-md bg-gray-50 border border-gray-200 space-y-1.5">
-                <label class="block text-[11px] font-bold text-gray-700">Pilih Bank Virtual Account:</label>
-                <div class="grid grid-cols-4 gap-1.5 text-xs font-semibold">
-                  <button
-                    v-for="bank in ['MANDIRI', 'BCA', 'BRI', 'BNI'] as const"
-                    :key="bank"
-                    type="button"
-                    class="py-1.5 px-2 rounded border text-center cursor-pointer transition-colors"
-                    :class="buyVaBank === bank ? 'border-blue-600 bg-blue-600 text-white font-bold' : 'border-gray-300 bg-white text-gray-700 hover:bg-gray-100'"
-                    @click="buyVaBank = bank"
-                  >
-                    {{ bank }}
-                  </button>
-                </div>
-              </div>
-
-              <!-- Input Email & Nama -->
-              <div class="space-y-2">
-                <div>
-                  <label class="block text-xs font-bold text-gray-700 mb-1">
-                    Email Penerima Lisensi <span class="text-rose-500">*</span>
-                  </label>
-                  <input
-                    v-model="buyEmail"
-                    type="email"
-                    placeholder="nama@toko-anda.com"
-                    class="w-full px-3 py-2 rounded-md border border-gray-300 bg-white text-xs text-gray-900 focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-blue-500 placeholder:text-gray-400 shadow-2xs"
-                  />
-                  <p class="text-[10px] text-gray-500 mt-0.5">
-                    Bukti pembayaran resmi dan kunci lisensi cadangan dikirim ke email ini.
-                  </p>
-                </div>
-
-                <div>
-                  <label class="block text-xs font-bold text-gray-700 mb-1">
-                    Nama Toko / Pemilik (Opsional)
-                  </label>
-                  <input
-                    v-model="buyName"
-                    type="text"
-                    placeholder="Contoh: Toko Berkah Jaya"
-                    class="w-full px-3 py-2 rounded-md border border-gray-300 bg-white text-xs text-gray-900 focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-blue-500 placeholder:text-gray-400 shadow-2xs"
-                  />
-                </div>
-              </div>
-
-              <!-- Tombol Mulai Pembayaran In-App (Alur 2 B) -->
               <button
                 type="button"
                 class="w-full py-2.5 rounded-md font-bold text-xs bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white transition-all shadow-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-                :disabled="isCreatingCheckout || !buyEmail.trim()"
-                @click="handleStartInAppCheckout"
+                :disabled="isCreatingCheckout"
+                @click="handleOpenHostedCheckout"
               >
                 <RefreshCw v-if="isCreatingCheckout" :size="15" class="animate-spin" />
-                <Sparkles v-else :size="15" />
+                <ExternalLink v-else :size="15" />
                 <span>
-                  {{ isCreatingCheckout
-                    ? 'Menyiapkan Pembayaran In-App...'
-                    : (buyRail === 'qris' ? 'Tampilkan QRIS Pembayaran (Rp 135.000)' : `Buat VA ${buyVaBank} (Rp 135.000)`)
-                  }}
+                  {{ isCreatingCheckout ? 'Membuka Halaman Pembayaran...' : 'Buka Halaman Pembayaran Resmi' }}
                 </span>
               </button>
 
-              <div class="text-[11px] text-gray-500 bg-gray-50 p-2.5 rounded border border-gray-200 flex items-start gap-2">
-                <span class="text-emerald-600 font-bold shrink-0">⚡</span>
-                <div class="leading-relaxed">
-                  <strong>Alur 2 B (In-App Checkout):</strong><br />
-                  Kode QRIS / VA langsung muncul di dalam layar kasir ini. Setelah dibayar, aplikasi otomatis aktif tanpa perlu copy-paste serial key.
-                </div>
-              </div>
+              <p class="text-[11px] text-gray-500 bg-gray-50 p-2.5 rounded border border-gray-200 leading-relaxed">
+                Pilihan metode pembayaran (QRIS, Virtual Account, E-Wallet, atau Kartu) tersedia di halaman checkout resmi. Sudah membayar dan mendapat kode? Masukkan di tab <strong>Punya Kode?</strong>.
+              </p>
             </div>
 
             <!-- Bantuan WhatsApp -->
@@ -989,7 +844,7 @@ onUnmounted(() => {
                 @click="activeTab = 'buy'"
               >
                 <Sparkles :size="13" />
-                <span>Belum punya kode lisensi? Beli lisensi via QRIS / VA langsung di sini</span>
+                <span>Belum punya kode lisensi? Beli di halaman pembayaran resmi</span>
               </button>
             </div>
 
@@ -1031,44 +886,53 @@ onUnmounted(() => {
               <input
                 v-model="configAppId"
                 type="text"
-                placeholder="app_2ee4f785d508"
+                placeholder="app_c0d2fecb36dd"
                 class="w-full px-3 py-1.5 rounded-md border border-gray-300 bg-white text-gray-900 font-mono text-xs focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
               />
             </div>
 
             <div>
-              <label class="block font-medium text-gray-700 mb-1">Publishable Key</label>
+              <label class="block font-medium text-gray-700 mb-1">Client Mode Marker</label>
               <input
                 v-model="configApiKey"
                 type="text"
-                placeholder="tt_live_xxxx"
+                placeholder="tt_test_client"
                 class="w-full px-3 py-1.5 rounded-md border border-gray-300 bg-white text-gray-900 font-mono text-xs focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
               />
             </div>
 
             <div>
-              <label class="block font-medium text-gray-700 mb-1">Base URL</label>
+              <label class="block font-medium text-gray-700 mb-1">API Base URL</label>
               <input
                 v-model="configBaseUrl"
                 type="text"
-                placeholder="https://tertaut.com/api/v1"
+                placeholder="https://api.tertaut.com"
                 class="w-full px-3 py-1.5 rounded-md border border-gray-300 bg-white text-gray-900 font-mono text-xs focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
               />
             </div>
 
-            <div class="flex items-center justify-between pt-1.5">
+            <div class="flex items-center justify-between gap-2 pt-1.5">
               <span v-if="configSavedMsg" class="text-emerald-600 font-bold flex items-center gap-1">
                 <Check :size="13" /> Tersimpan!
               </span>
-              <span v-else class="text-[11px] text-gray-400">Mode: {{ (licenseStore.apiConfig.apiKey || '').startsWith('tt_test_') ? 'Sandbox' : 'Production' }}</span>
+              <span v-else class="text-[11px] text-gray-400">Mode: {{ (licenseStore.apiConfig.apiKey || '').startsWith('tt_test_') ? 'Test' : 'Live' }}</span>
 
-              <button
-                type="button"
-                class="px-3 py-1.5 rounded-md bg-gray-800 hover:bg-gray-900 text-white font-semibold cursor-pointer ml-auto shadow-2xs"
-                @click="handleSaveConfig"
-              >
-                Simpan
-              </button>
+              <div class="flex items-center gap-2 ml-auto">
+                <button
+                  type="button"
+                  class="px-2.5 py-1.5 rounded-md bg-white hover:bg-gray-100 border border-gray-300 text-gray-700 font-semibold cursor-pointer shadow-2xs"
+                  @click="handleResetConfig"
+                >
+                  Reset (.env)
+                </button>
+                <button
+                  type="button"
+                  class="px-3 py-1.5 rounded-md bg-gray-800 hover:bg-gray-900 text-white font-semibold cursor-pointer shadow-2xs"
+                  @click="handleSaveConfig"
+                >
+                  Simpan
+                </button>
+              </div>
             </div>
           </div>
         </div>

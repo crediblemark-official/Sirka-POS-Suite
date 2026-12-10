@@ -445,6 +445,14 @@ export const useLicenseStore = defineStore('license', () => {
   }
 
   /**
+   * Mereset konfigurasi API Tertaut kembali ke nilai default environment (.env).
+   */
+  function resetApiConfigToEnv(): TertautApiConfig {
+    apiConfig.value = getTertautConfig();
+    return apiConfig.value;
+  }
+
+  /**
    * Helper pengecekan fitur entitlement (Feature Flags).
    */
   function hasFeature(featureName: string): boolean {
@@ -471,15 +479,12 @@ export const useLicenseStore = defineStore('license', () => {
   }
 
   /**
-   * Membuat sesi Tertaut MoR Checkout (QRIS / Virtual Account) untuk pembelian atau perpanjangan lisensi.
+   * Membuat sesi Tertaut Hosted Checkout untuk pembelian atau perpanjangan lisensi.
    */
   async function startCheckout(options: {
     customerEmail?: string;
     customerName?: string;
     amount?: number;
-    paymentRail?: string;
-    preferredPaymentChannel?: string;
-    vaBank?: string;
     redirectUrl?: string;
   }) {
     errorMessage.value = null;
@@ -492,9 +497,6 @@ export const useLicenseStore = defineStore('license', () => {
         customerEmail: email,
         customerName: name,
         amount,
-        paymentRail: options.paymentRail,
-        preferredPaymentChannel: options.preferredPaymentChannel,
-        vaBank: options.vaBank,
         redirectUrl: options.redirectUrl,
         hwid: hwid.value
       });
@@ -566,6 +568,7 @@ export const useLicenseStore = defineStore('license', () => {
     startHeartbeat,
     stopHeartbeat,
     updateApiConfig,
+    resetApiConfigToEnv,
     hasFeature,
     getFeature,
     openLicenseModal,

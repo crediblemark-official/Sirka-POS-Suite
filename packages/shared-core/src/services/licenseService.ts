@@ -1,7 +1,12 @@
 /**
- * Tertaut.com Licensing Service
- * Integrasi client SDK @tertaut/sdk untuk Universal Cryptographic Licensing,
- * offline Ed25519 verification, device seat locking, dan floating lease heartbeat.
+ * Tertaut.com Licensing Service (Tertaut v3)
+ *
+ * Adapter di atas @tertaut/sdk ^0.3 yang mempertahankan bentuk hasil yang dipakai licenseStore.
+ * Prinsip v3:
+ * - Klien TIDAK menyimpan API key rahasia. `apiKey` SDK hanya penanda mode (tt_live_client / tt_test_client).
+ * - Lease Ed25519 diverifikasi dengan public key produk yang di-pin di klien (VITE_TERTAUT_PUBLIC_KEY),
+ *   bukan dengan key yang dikirim server.
+ * - Status pembayaran dibaca lewat GET /v1/checkout/status/{transactionId}?ticket=...
  */
 
 import {
@@ -13,78 +18,92 @@ import {
   TertautRateLimitError,
   HeartbeatLeaseError,
   VersionFloorError,
+  verifyEd25519LeaseOffline,
   type LicenseActivateResult,
   type LicenseCheckResult,
   type LicenseValidateResult,
-  type HeartbeatSession
+  type HeartbeatSession,
+  type SignedLicenseLease,
+  type LicenseLeasePayload
 } from '@tertaut/sdk';
 import type { TertautApiConfig } from '@sirka/shared-types';
 import { safeParse } from '@sirka/shared-utils';
 
-const CONFIG_STORAGE_KEY = 'sirka_pos_tertaut_config_v2';
-export const DEFAULT_TERTAUT_APP_ID = 'app_2ee4f785d508';
-export const DEFAULT_TERTAUT_PUBLISHABLE_KEY = 'tt_live_b708848eca167fd14d403c5dda7a42a5';
-export const DEFAULT_TERTAUT_SECRET_KEY = 'tt_secret_7844a376ab63eea279d88d6db63d2f6b80befee7de7213a4';
-export const DEFAULT_TERTAUT_SLUG = 'kasir-sirka-pos-suite';
-export const DEFAULT_TERTAUT_PRICE = 135000;
-export const DEFAULT_TERTAUT_BASE_URL = 'https://tertaut.com';
+const CONFIG_STORAGE_KEY = 'sirka_pos_tertaut_config_v3';
 
-function normalizeBaseUrl(rawUrl?: string): string {
-  let url = (rawUrl || DEFAULT_TERTAUT_BASE_URL).trim().replace(/\/+$/, '');
-  if (url.endsWith('/api/v1')) {
-    url = url.slice(0, -7);
-  }
-  return url || DEFAULT_TERTAUT_BASE_URL;
+type TertautMode = 'live' | 'test';
+
+function envValue(name: string): string | undefined {
+  if (typeof import.meta === 'undefined') return undefined;
+  const v = (import.meta.env as Record<string, unknown> | undefined)?.[name];
+  return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+}
+
+export const DEFAULT_TERTAUT_APP_ID = 'app_c0d2fecb36dd';
+export const DEFAULT_TERTAUT_PUBLIC_KEY = 'hherbQmR4uJeFGDAdIB_wRh7Qx1wFfMPX-tw5-3hpyQ';
+export const DEFAULT_TERTAUT_MODE: TertautMode = 'test';
+export const DEFAULT_TERTAUT_SLUG = 'sirka-pos-suite';
+export const DEFAULT_TERTAUT_PRICE = 135000;
+export const DEFAULT_TERTAUT_BASE_URL = 'https://api.tertaut.com';
+export const DEFAULT_TERTAUT_WEB_URL = 'https://tertaut.com';
+
+function resolveMode(): TertautMode {
+  return envValue('VITE_TERTAUT_MODE') === 'live' ? 'live' : envValue('VITE_TERTAUT_MODE') === 'test' ? 'test' : DEFAULT_TERTAUT_MODE;
+}
+
+/** Penanda mode non-rahasia agar SDK lolos validasi prefix. Bukan kredensial. */
+function clientKeyMarker(mode: TertautMode): string {
+  return `tt_${mode}_client`;
+}
+
+function normalizeBaseUrl(rawUrl?: string, fallback = DEFAULT_TERTAUT_BASE_URL): string {
+  const url = (rawUrl || fallback).trim().replace(/\/+$/, '');
+  return url || fallback;
+}
+
+function envConfig(): TertautApiConfig {
+  return {
+    apiKey: clientKeyMarker(resolveMode()),
+    appId: envValue('VITE_TERTAUT_APP_ID') || DEFAULT_TERTAUT_APP_ID,
+    baseUrl: normalizeBaseUrl(envValue('VITE_TERTAUT_BASE_URL')),
+    webUrl: normalizeBaseUrl(envValue('VITE_TERTAUT_WEB_URL'), DEFAULT_TERTAUT_WEB_URL),
+    publicKey: envValue('VITE_TERTAUT_PUBLIC_KEY') || DEFAULT_TERTAUT_PUBLIC_KEY,
+    slug: envValue('VITE_TERTAUT_SLUG') || DEFAULT_TERTAUT_SLUG,
+    targetPrice: Number(envValue('VITE_TERTAUT_PRICE')) || DEFAULT_TERTAUT_PRICE
+  };
 }
 
 /**
- * Mendapatkan konfigurasi API Tertaut aktif.
- * Di mode produksi (build CI/CD): murni menggunakan nilai dari env variables.
- * Di mode dev: localStorage dapat digunakan untuk pengujian kustom.
+ * Konfigurasi aktif. Di build produksi murni dari env; di dev, localStorage boleh menimpa.
  */
 export function getTertautConfig(): TertautApiConfig {
-  const envApiKey = (typeof import.meta !== 'undefined' && (import.meta.env?.VITE_TERTAUT_PUBLISHABLE_KEY || import.meta.env?.VITE_TERTAUT_API_KEY)) || DEFAULT_TERTAUT_PUBLISHABLE_KEY;
-  const envSecretKey = (typeof import.meta !== 'undefined' && (import.meta.env?.VITE_TERTAUT_SECRET_KEY || import.meta.env?.TERTAUT_SECRET_KEY)) || DEFAULT_TERTAUT_SECRET_KEY;
-  const envAppId = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_TERTAUT_APP_ID) || DEFAULT_TERTAUT_APP_ID;
-  const envBaseUrl = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_TERTAUT_BASE_URL) || DEFAULT_TERTAUT_BASE_URL;
-  const envSlug = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_TERTAUT_SLUG) || DEFAULT_TERTAUT_SLUG;
-  const envPrice = Number(typeof import.meta !== 'undefined' && import.meta.env?.VITE_TERTAUT_PRICE) || DEFAULT_TERTAUT_PRICE;
-
-  // Di mode produksi, selalu gunakan konfigurasi murni dari env (disuntikkan saat build CI/CD)
+  const base = envConfig();
   if (typeof import.meta !== 'undefined' && import.meta.env?.PROD) {
-    return {
-      apiKey: envApiKey,
-      secretKey: envSecretKey,
-      appId: envAppId,
-      baseUrl: normalizeBaseUrl(envBaseUrl),
-      slug: envSlug,
-      targetPrice: envPrice
-    };
+    return base;
   }
 
   const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(CONFIG_STORAGE_KEY) : null;
   const parsed = safeParse<Partial<TertautApiConfig>>(saved, {}, 'TertautConfig');
 
   return {
-    apiKey: parsed.apiKey || envApiKey,
-    secretKey: parsed.secretKey || envSecretKey,
-    appId: parsed.appId || envAppId,
-    baseUrl: normalizeBaseUrl(parsed.baseUrl || envBaseUrl),
-    slug: parsed.slug || envSlug,
-    targetPrice: parsed.targetPrice || envPrice
+    apiKey: base.apiKey,
+    appId: parsed.appId || base.appId,
+    baseUrl: normalizeBaseUrl(parsed.baseUrl || base.baseUrl),
+    webUrl: normalizeBaseUrl(parsed.webUrl || base.webUrl, DEFAULT_TERTAUT_WEB_URL),
+    publicKey: parsed.publicKey || base.publicKey,
+    slug: parsed.slug || base.slug,
+    targetPrice: parsed.targetPrice || base.targetPrice
   };
 }
 
-/**
- * Menyimpan konfigurasi API Tertaut baru ke local storage.
- */
 export function saveTertautConfig(config: Partial<TertautApiConfig>): TertautApiConfig {
   const current = getTertautConfig();
   const updated: TertautApiConfig = {
-    apiKey: (config.apiKey !== undefined ? config.apiKey : current.apiKey).trim(),
-    secretKey: (config.secretKey !== undefined ? config.secretKey : current.secretKey)?.trim(),
+    apiKey: current.apiKey,
     appId: (config.appId !== undefined ? config.appId : current.appId).trim(),
     baseUrl: normalizeBaseUrl(config.baseUrl !== undefined ? config.baseUrl : current.baseUrl),
+    webUrl: normalizeBaseUrl(config.webUrl !== undefined ? config.webUrl : current.webUrl, DEFAULT_TERTAUT_WEB_URL),
+    publicKey: (config.publicKey !== undefined ? config.publicKey : current.publicKey)?.trim(),
     slug: (config.slug !== undefined ? config.slug : current.slug)?.trim() || DEFAULT_TERTAUT_SLUG,
     targetPrice: config.targetPrice !== undefined ? config.targetPrice : current.targetPrice
   };
@@ -95,17 +114,8 @@ export function saveTertautConfig(config: Partial<TertautApiConfig>): TertautApi
   return updated;
 }
 
-
-/**
- * Membuat atau mendapatkan instance client SDK Tertaut.
- */
 export function createTertautClient(customConfig?: Partial<TertautApiConfig>): Tertaut {
   const config = { ...getTertautConfig(), ...customConfig };
-
-  if ((!config.apiKey || !config.appId) && typeof import.meta !== 'undefined' && import.meta.env?.DEV) {
-    console.warn('[Tertaut Licensing] Peringatan: VITE_TERTAUT_PUBLISHABLE_KEY atau VITE_TERTAUT_APP_ID belum diisi di file .env');
-  }
-
   return new Tertaut({
     apiKey: config.apiKey,
     appId: config.appId,
@@ -115,7 +125,7 @@ export function createTertautClient(customConfig?: Partial<TertautApiConfig>): T
 }
 
 /**
- * Mengubah pesan error teknis menjadi pesan yang jelas dan ramah pengguna dalam Bahasa Indonesia.
+ * Mengubah pesan error teknis menjadi pesan ramah pengguna dalam Bahasa Indonesia.
  */
 export function formatLicensingError(err: unknown): string {
   if (err instanceof SeatLimitExceededError) {
@@ -138,7 +148,7 @@ export function formatLicensingError(err: unknown): string {
     return 'Terlalu banyak permintaan. Tunggu sebentar.';
   }
   if (err instanceof TertautError) {
-    if (err.code === 'LICENSE_NOT_FOUND') {
+    if (err.code === 'LICENSE_NOT_FOUND' || err.status === 404) {
       return 'Kode lisensi tidak ditemukan.';
     }
     if (err.code === 'APP_MISMATCH') {
@@ -158,11 +168,106 @@ export function formatLicensingError(err: unknown): string {
   return String(err || 'Terjadi kesalahan sistem lisensi.');
 }
 
-function detectPlatform(): 'android' | 'desktop' {
-  if (typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent)) {
-    return 'android';
+/** Isi `offlineToken` di store: lease bertanda tangan + key yang dipakai memverifikasinya. */
+interface StoredLease {
+  signedLease: SignedLicenseLease;
+  publicKeyB64: string;
+}
+
+function encodeStoredLease(lease: StoredLease): string {
+  return JSON.stringify(lease);
+}
+
+function decodeStoredLease(raw?: string | null): StoredLease | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<StoredLease>;
+    if (parsed?.signedLease?.payload_b64 && parsed.signedLease.signature_b64 && parsed.publicKeyB64) {
+      return parsed as StoredLease;
+    }
+  } catch {
+    /* token lama (JWT v2) atau rusak: dianggap tidak ada */
   }
-  return 'desktop';
+  return null;
+}
+
+interface V3ActivateResponse {
+  valid?: boolean;
+  appId?: string;
+  licenseId?: string;
+  publicKeyB64?: string;
+  signedLease?: SignedLicenseLease;
+}
+
+/**
+ * Memverifikasi lease dari server dengan public key yang di-pin, lalu menormalisasi
+ * ke bentuk yang dipakai store. Melempar Error bila lease tidak sah.
+ */
+async function verifyV3Activation(
+  res: V3ActivateResponse,
+  hwid: string,
+  config: TertautApiConfig
+): Promise<{ stored: StoredLease; payload: LicenseLeasePayload; inGracePeriod: boolean }> {
+  if (!res?.signedLease) {
+    throw new Error('Respons server tidak berisi lease lisensi.');
+  }
+  const publicKeyB64 = config.publicKey || res.publicKeyB64;
+  if (!publicKeyB64) {
+    throw new Error('Public key produk belum dikonfigurasi.');
+  }
+  const verified = await verifyEd25519LeaseOffline(res.signedLease, {
+    publicKeyB64,
+    currentHwid: hwid
+  });
+  if (!verified.valid || !verified.payload) {
+    throw new Error(`Lease lisensi tidak sah (${verified.reason || 'INVALID'}).`);
+  }
+  return {
+    stored: { signedLease: res.signedLease, publicKeyB64 },
+    payload: verified.payload,
+    inGracePeriod: verified.inGracePeriod
+  };
+}
+
+function toActivateResult(
+  stored: StoredLease,
+  payload: LicenseLeasePayload,
+  inGracePeriod: boolean
+): LicenseActivateResult {
+  const floating = payload.license_type === 'floating';
+  return {
+    success: true,
+    message: 'Aktivasi lisensi berhasil.',
+    activated: true,
+    data: {
+      licenseToken: encodeStoredLease(stored),
+      status: inGracePeriod ? 'GRACE_PERIOD' : 'ACTIVE',
+      expiresAt: payload.expires_at ?? null,
+      seatsUsed: 1,
+      maxSeats: Number((payload.entitlements as any)?.max_seats) || 1,
+      floating,
+      entitlements: payload.entitlements || {},
+      licenseVersion: 1,
+      leaseKey: floating ? payload.lease_id : undefined
+    }
+  };
+}
+
+function featureHelpers(feats: Record<string, any>) {
+  return {
+    hasFeature: (name: string) => Boolean(feats?.[name]),
+    getFeature: <T = any>(name: string, defaultValue?: T) =>
+      (feats && feats[name] !== undefined ? feats[name] : defaultValue) as T
+  };
+}
+
+function isAuthoritativeRejection(err: unknown): boolean {
+  return (
+    err instanceof LicenseRevokedError ||
+    err instanceof LicenseExpiredError ||
+    err instanceof SeatLimitExceededError ||
+    (err instanceof TertautError && [401, 403, 404, 409].includes(err.status ?? 0))
+  );
 }
 
 export const licenseService = {
@@ -175,18 +280,21 @@ export const licenseService = {
     deviceName?: string;
     config?: Partial<TertautApiConfig>;
   }): Promise<LicenseActivateResult> {
+    const config = { ...getTertautConfig(), ...payload.config };
     const client = createTertautClient(payload.config);
-    return await client.licensing.activate({
+    const raw = (await client.licensing.activate({
       licenseKey: payload.licenseKey.trim(),
       hwid: payload.hwid,
       deviceName: payload.deviceName
-    });
+    })) as unknown as V3ActivateResponse;
+    const { stored, payload: leasePayload, inGracePeriod } = await verifyV3Activation(raw, payload.hwid, config);
+    return toActivateResult(stored, leasePayload, inGracePeriod);
   },
 
   /**
-   * Memeriksa status lisensi dengan dual-mode:
-   * 1. Mencoba validasi online ke server Tertaut.
-   * 2. Jika offline/gangguan jaringan dan ada offlineToken, verifikasi kriptografis Ed25519 lokal.
+   * Memeriksa lisensi: online lebih dulu (aktivasi idempoten per perangkat), lalu
+   * verifikasi Ed25519 lokal dari lease tersimpan hanya bila server tidak terjangkau.
+   * Penolakan otoritatif server (dicabut/kedaluwarsa/tidak ditemukan) tidak jatuh ke offline.
    */
   async check(payload: {
     licenseKey: string;
@@ -197,19 +305,78 @@ export const licenseService = {
     platform?: 'android' | 'desktop';
     config?: Partial<TertautApiConfig>;
   }): Promise<LicenseCheckResult> {
+    const config = { ...getTertautConfig(), ...payload.config };
     const client = createTertautClient(payload.config);
-    return await client.licensing.check({
-      licenseKey: payload.licenseKey.trim(),
-      hwid: payload.hwid,
-      offlineToken: payload.offlineToken || undefined,
-      allowOfflineFallback: payload.allowOfflineFallback !== false,
-      appVersion: payload.appVersion || '0.2.7',
-      platform: payload.platform || detectPlatform()
-    });
+    const fallbackAllowed = payload.allowOfflineFallback !== false;
+
+    try {
+      const raw = (await client.licensing.activate({
+        licenseKey: payload.licenseKey.trim(),
+        hwid: payload.hwid
+      })) as unknown as V3ActivateResponse;
+      const { payload: p, inGracePeriod } = await verifyV3Activation(raw, payload.hwid, config);
+      const feats = (p.entitlements || {}) as Record<string, any>;
+      return {
+        valid: true,
+        source: 'online',
+        status: inGracePeriod ? 'GRACE_PERIOD' : 'ACTIVE',
+        expiresAt: p.expires_at ?? null,
+        entitlements: feats,
+        licenseVersion: 1,
+        ...featureHelpers(feats)
+      };
+    } catch (err) {
+      if (isAuthoritativeRejection(err)) {
+        const code = err instanceof TertautError ? err.code : undefined;
+        return {
+          valid: false,
+          source: 'online',
+          status: code === 'LICENSE_REVOKED' ? 'REVOKED' : code === 'LICENSE_EXPIRED' ? 'EXPIRED' : code || 'INVALID',
+          expiresAt: null,
+          entitlements: {},
+          licenseVersion: 1,
+          reason: code,
+          message: formatLicensingError(err),
+          ...featureHelpers({})
+        };
+      }
+      if (!fallbackAllowed) throw err;
+    }
+
+    const stored = decodeStoredLease(payload.offlineToken);
+    if (stored) {
+      const off = await verifyEd25519LeaseOffline(stored.signedLease, {
+        publicKeyB64: config.publicKey || stored.publicKeyB64,
+        currentHwid: payload.hwid
+      });
+      const feats = (off.payload?.entitlements || {}) as Record<string, any>;
+      return {
+        valid: off.valid,
+        source: 'offline',
+        status: off.valid ? (off.inGracePeriod ? 'GRACE_PERIOD' : 'ACTIVE') : 'INVALID',
+        expiresAt: off.payload?.expires_at ?? null,
+        entitlements: feats,
+        licenseVersion: 1,
+        reason: off.reason,
+        ...featureHelpers(feats)
+      };
+    }
+
+    return {
+      valid: false,
+      source: 'offline',
+      status: 'UNAVAILABLE',
+      expiresAt: null,
+      entitlements: {},
+      licenseVersion: 1,
+      reason: 'SERVER_UNREACHABLE_NO_OFFLINE_TOKEN',
+      ...featureHelpers({})
+    };
   },
 
   /**
-   * Validasi online penuh untuk memperbarui token offline grace Ed25519 yang terotasi.
+   * Validasi online penuh untuk memperbarui lease tersimpan.
+   * `offlineGraceToken` berisi lease baru (format StoredLease) untuk disimpan store.
    */
   async validate(payload: {
     licenseKey: string;
@@ -218,17 +385,26 @@ export const licenseService = {
     platform?: 'android' | 'desktop';
     config?: Partial<TertautApiConfig>;
   }): Promise<LicenseValidateResult> {
+    const config = { ...getTertautConfig(), ...payload.config };
     const client = createTertautClient(payload.config);
-    return await client.licensing.validate({
+    const raw = (await client.licensing.activate({
       licenseKey: payload.licenseKey.trim(),
-      hardwareId: payload.hwid,
-      appVersion: payload.appVersion || '0.2.7',
-      platform: payload.platform || detectPlatform()
-    });
+      hwid: payload.hwid
+    })) as unknown as V3ActivateResponse;
+    const { stored, payload: p, inGracePeriod } = await verifyV3Activation(raw, payload.hwid, config);
+    return {
+      valid: true,
+      licenseKey: payload.licenseKey.trim(),
+      status: inGracePeriod ? 'GRACE_PERIOD' : 'ACTIVE',
+      expiresAt: p.expires_at ?? null,
+      offlineGraceToken: encodeStoredLease(stored),
+      entitlements: p.entitlements || {},
+      licenseVersion: 1
+    };
   },
 
   /**
-   * Melepas kursi perangkat (deactivate seat) agar kuota seat dapat dipakai di PC lain.
+   * Melepas kursi perangkat (lisensi floating). Lisensi non-floating dilepas lewat dashboard Tertaut.
    */
   async deactivate(payload: {
     licenseKey: string;
@@ -272,25 +448,25 @@ export const licenseService = {
   },
 
   /**
-   * Mengambil URL checkout resmi Tertaut (https://tertaut.com/pay/:slug).
+   * URL halaman checkout hosted Tertaut: {web}/pay/?app={appId}.
+   * Produk mode test membutuhkan &test=1.
    */
-  getOfficialCheckoutUrl(slug?: string): string {
+  getOfficialCheckoutUrl(_slug?: string): string {
     const config = getTertautConfig();
-    const appSlug = slug || config.slug || DEFAULT_TERTAUT_SLUG;
-    return `${config.baseUrl}/pay/${appSlug}`;
+    const testSuffix = config.apiKey.startsWith('tt_test_') ? '&test=1' : '';
+    return `${config.webUrl}/pay/?app=${encodeURIComponent(config.appId)}${testSuffix}`;
   },
 
   /**
-   * Mengambil URL checkout MoR (Merchant of Record) di Tertaut untuk pembelian/perpanjangan lisensi.
-   * Mendukung S2S session creation untuk produk dengan mode "Harga: Dinamis S2S" via secret key.
+   * Membuat sesi checkout (POST /v1/checkout/session). Harga ditentukan server dari paket produk;
+   * klien tidak boleh menentukan nominal. Pembayaran diselesaikan di halaman hosted (`checkoutUrl`),
+   * lalu status dipantau dengan getPaymentStatus.
    */
   async createCheckout(options: {
     customerEmail?: string;
     customerName?: string;
     amount?: number;
-    paymentRail?: string;
     preferredPaymentChannel?: string;
-    vaBank?: string;
     redirectUrl?: string;
     hwid?: string;
     config?: Partial<TertautApiConfig>;
@@ -301,105 +477,66 @@ export const licenseService = {
     checkoutUrl: string;
     hostedPayUrl?: string;
     amount?: number;
-    qrDataUrl?: string;
-    paymentCode?: string;
-    paymentRail?: string;
-    vaBank?: string;
     expiresAt?: string;
     status?: string;
   }> {
     const config = { ...getTertautConfig(), ...options.config };
-    const amount = options.amount ?? config.targetPrice ?? DEFAULT_TERTAUT_PRICE;
     const email = (options.customerEmail || 'pos-kasir@sirkapos.com').trim();
-    const name = (options.customerName || 'Kasir Sirka POS').trim();
-    const secretKey = config.secretKey || DEFAULT_TERTAUT_SECRET_KEY;
-    const rail = options.paymentRail || options.preferredPaymentChannel || 'qris';
 
-    // Jika secretKey tersedia, gunakan inisiasi sesi S2S terpercaya (diperlukan untuk produk bertipe Harga Dinamis S2S)
-    if (secretKey && secretKey.startsWith('tt_secret_')) {
-      const endpoint = `${config.baseUrl}/api/v1/checkout/session`;
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${secretKey}`
-        },
-        body: JSON.stringify({
-          appId: config.appId,
-          amount,
-          customerEmail: email,
-          buyerEmail: email,
-          customerName: name,
-          paymentRail: rail,
-          preferredPaymentChannel: rail,
-          vaBank: options.vaBank,
-          bank: options.vaBank,
-          redirectUrl: options.redirectUrl,
-          grantDays: 365,
-          metadata: {
-            hwid: options.hwid,
-            source: 'desktop_pos_client'
-          }
-        })
-      });
-
-      const data = await response.json() as any;
-      if (!response.ok || !data.success) {
-        throw new Error(data.error || data.message || 'Gagal membuat sesi pembayaran dinamis via S2S');
-      }
-
-      return {
-        success: true,
-        transactionId: data.transactionId || data.data?.sessionId,
-        ticket: data.ticket || data.data?.ticket,
-        checkoutUrl: data.checkoutUrl || data.data?.checkoutUrl,
-        hostedPayUrl: data.hostedPayUrl || data.data?.hostedPayUrl,
-        amount: data.amount || amount,
-        qrDataUrl: data.qrDataUrl || data.data?.qrDataUrl,
-        paymentCode: data.paymentCode || data.data?.paymentCode,
-        paymentRail: data.paymentRail || data.data?.paymentRail || rail,
-        vaBank: data.vaBank || data.data?.vaBank || options.vaBank,
-        expiresAt: data.expiresAt || data.data?.expiresAt,
-        status: 'PENDING'
-      };
-    }
-
-    // Fallback: Gunakan SDK bawaan untuk produk bertipe harga tetap di dashboard
     const client = createTertautClient(options.config);
     const res = await client.checkout({
       customerEmail: email,
-      customerName: name,
-      amount,
-      paymentRail: rail as any,
-      preferredPaymentChannel: rail as any,
-      vaBank: options.vaBank,
-      redirectUrl: options.redirectUrl,
+      customerName: options.customerName?.trim(),
+      preferredPaymentChannel: options.preferredPaymentChannel,
       autoRedirect: false
     });
 
+    const raw = res as unknown as Record<string, any>;
+    const fallbackUrl = `${config.webUrl}/pay/?app=${encodeURIComponent(config.appId)}${config.apiKey.startsWith('tt_test_') ? '&test=1' : ''}`;
+    const checkoutUrl = res.checkoutUrl || res.hostedPayUrl || fallbackUrl;
+
     return {
       success: true,
-      transactionId: res.transactionId,
+      transactionId: res.transactionId || raw.transactionId,
       ticket: res.ticket,
-      checkoutUrl: res.checkoutUrl,
-      hostedPayUrl: (res as any).hostedPayUrl,
-      amount: res.amount,
-      qrDataUrl: res.qrDataUrl,
-      paymentCode: res.paymentCode,
-      paymentRail: rail,
+      checkoutUrl,
+      hostedPayUrl: res.hostedPayUrl || checkoutUrl,
+      amount: res.amount ?? raw.amountCents,
+      expiresAt: res.expiresAt,
       status: 'PENDING'
     };
   },
 
   /**
-   * Mengecek status pembayaran transaksi MoR Checkout di Tertaut.
+   * Status pembayaran: GET /v1/checkout/status/{transactionId}?ticket=...
+   * Mengembalikan license key setelah status PAID.
    */
   async getPaymentStatus(
     transactionId: string,
     ticket?: string,
     config?: Partial<TertautApiConfig>
-  ) {
-    const client = createTertautClient(config);
-    return await client.getPaymentStatus(transactionId, ticket);
+  ): Promise<{
+    success: boolean;
+    transactionId: string;
+    paymentStatus: 'PENDING' | 'PAID' | 'EXPIRED' | 'FAILED' | string;
+    licenseKey?: string | null;
+    amount?: number;
+    checkoutUrl?: string | null;
+    paidAt?: string | null;
+  }> {
+    const cfg = { ...getTertautConfig(), ...config };
+    const url = `${cfg.baseUrl}/v1/checkout/status/${encodeURIComponent(transactionId)}?ticket=${encodeURIComponent(ticket || '')}`;
+    const response = await fetch(url, { headers: { Accept: 'application/json' } });
+    const text = await response.text();
+    let data: any = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      /* body bukan JSON */
+    }
+    if (!response.ok) {
+      throw new Error(data?.error?.message || data?.message || `Gagal membaca status pembayaran (HTTP ${response.status}).`);
+    }
+    return data;
   }
 };

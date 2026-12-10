@@ -37,12 +37,17 @@ export interface LicenseInfo {
 }
 
 export interface TertautApiConfig {
+  /** Penanda mode non-rahasia (tt_live_client / tt_test_client). Bukan kredensial. */
   apiKey: string;
   appId: string;
+  /** Base URL API, mis. https://api.tertaut.com */
   baseUrl: string;
+  /** Base URL web checkout, mis. https://tertaut.com */
+  webUrl?: string;
+  /** Public key Ed25519 produk (base64url) untuk verifikasi lease. */
+  publicKey?: string;
   slug?: string;
   targetPrice?: number;
-  secretKey?: string;
 }
 
 export interface TertautCheckoutSessionResult {
@@ -52,8 +57,6 @@ export interface TertautCheckoutSessionResult {
   checkoutUrl: string;
   hostedPayUrl?: string;
   amount?: number;
-  qrDataUrl?: string;
-  paymentCode?: string;
   status?: string;
 }
 
